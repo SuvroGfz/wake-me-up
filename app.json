@@ -2,7 +2,7 @@
   "expo": {
     "name": "WakeMeUp",
     "slug": "wake-me-up",
-    "version": "1.0.7",
+    "version": "1.0.8",
     "orientation": "portrait",
     "icon": "./assets/images/wake-me-up.png",
     "scheme": "wakemeupapp",
@@ -26,7 +26,7 @@
       "bundleIdentifier": "com.suvro.wakemeup"
     },
     "android": {
-      "versionCode": 7,
+      "versionCode": 8,
       "package": "suvro.gfz.wakemeup",
       "permissions": [
         "ACCESS_FINE_LOCATION",

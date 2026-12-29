@@ -1,20 +1,20 @@
 // components/map/MapViewer.tsx
 // Native MapLibre map for viewing all alarms with geofences, user location, and controls.
 import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, StatusBar, Platform } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, StatusBar } from 'react-native';
 import {
   Map,
   Camera,
   UserLocation,
-  ViewAnnotation,
   Marker,
   GeoJSONSource,
   Layer,
   type CameraRef,
 } from '@maplibre/maplibre-react-native';
 import * as Location from 'expo-location';
-import { MAP_STYLE } from '@/constants/mapStyle';
-import { PROXIMITY_THRESHOLD_METERS } from '@/constants/values';
+import { DEFAULT_MAP_CENTER, MAP_STYLE } from '@/constants/mapStyle';
+import { getAlarmRadius } from '@/utils/alarmLogic';
+import MapAttribution from '@/components/map/MapAttribution';
 
 interface LatLng {
   latitude: number;
@@ -31,7 +31,6 @@ interface Alarm {
 
 interface MapViewerProps {
   alarms: Alarm[];
-  height?: number;
   onOpenAlarm?: (alarmId: string) => void;
 }
 
@@ -65,7 +64,7 @@ function createCirclePolygon(
   };
 }
 
-export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapViewerProps) {
+export default function MapViewer({ alarms, onOpenAlarm }: MapViewerProps) {
   const cameraRef = useRef<CameraRef>(null);
   const [filter, setFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [userLocation, setUserLocation] = useState<LatLng | null>(null);
@@ -99,7 +98,7 @@ export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapView
     const features = activeAlarms.map((alarm) =>
       createCirclePolygon(
         [alarm.coords.longitude, alarm.coords.latitude],
-        alarm.radius || PROXIMITY_THRESHOLD_METERS
+        getAlarmRadius(alarm)
       )
     );
 
@@ -118,7 +117,7 @@ export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapView
     const features = disabledAlarms.map((alarm) =>
       createCirclePolygon(
         [alarm.coords.longitude, alarm.coords.latitude],
-        alarm.radius || PROXIMITY_THRESHOLD_METERS
+        getAlarmRadius(alarm)
       )
     );
 
@@ -131,11 +130,14 @@ export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapView
   // ---- Location polling ----
   const fetchLocation = useCallback(async () => {
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
+      // Only check here: this runs every few seconds, so asking would reopen the dialog
+      const { status } = await Location.getForegroundPermissionsAsync();
       if (!isMounted.current) return;
       if (status !== 'granted') return;
       setLocationPermissionGranted(true);
-      const loc = await Location.getCurrentPositionAsync({});
+      const loc = await Location.getCurrentPositionAsync({
+        mayShowUserSettingsDialog: false, // this repeats, so the dialog would keep coming back
+      });
       if (!isMounted.current) return;
       setUserLocation({
         latitude: loc.coords.latitude,
@@ -147,7 +149,7 @@ export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapView
   }, []);
 
   useEffect(() => {
-    fetchLocation();
+    Location.requestForegroundPermissionsAsync().then(fetchLocation, fetchLocation);
     const interval = setInterval(fetchLocation, 5000);
     return () => clearInterval(interval);
   }, [fetchLocation]);
@@ -209,19 +211,19 @@ export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapView
         style={{ flex: 1 }}
         logo={false}
         attribution={false}
-        mapStyle={MAP_STYLE as any}
+        mapStyle={MAP_STYLE}
       >
         <Camera
           ref={cameraRef}
           initialViewState={{
             center: userLocation
               ? [userLocation.longitude, userLocation.latitude]
-              : [90.4125, 23.8103],
+              : [DEFAULT_MAP_CENTER.longitude, DEFAULT_MAP_CENTER.latitude],
             zoom: 12,
           }}
         />
 
-        {locationPermissionGranted && <UserLocation visible={true} />}
+        {locationPermissionGranted && <UserLocation />}
 
         {/* Geofence circles — Active alarms (green) */}
         {activeGeofenceGeoJSON && (
@@ -322,6 +324,8 @@ export default function MapViewer({ alarms, height = 300, onOpenAlarm }: MapView
           </TouchableOpacity>
         ))}
       </View>
+
+      <MapAttribution style={{ left: 8, bottom: 8 }} />
 
       {/* Control buttons — absolute overlay */}
       <View style={styles.buttonsContainer}>

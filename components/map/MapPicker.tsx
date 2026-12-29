@@ -1,13 +1,15 @@
 // components/map/MapPicker.tsx
 // Uber/Pathao-style location picker with a center pin that stays fixed
 // while the user pans the map. Tap "Confirm" to lock the location.
-import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity, Animated } from 'react-native';
-import { Map, Camera, UserLocation, ViewAnnotation, GeoJSONSource, Layer, type CameraRef, type MapRef } from '@maplibre/maplibre-react-native';
+import { Map, Camera, UserLocation, Marker, GeoJSONSource, Layer, type CameraRef, type MapRef } from '@maplibre/maplibre-react-native';
 import * as Location from 'expo-location';
-import { MAP_STYLE } from '@/constants/mapStyle';
+import { DEFAULT_MAP_CENTER, MAP_STYLE } from '@/constants/mapStyle';
 import { loadAlarms } from '@/services/alarmService';
-import { PROXIMITY_THRESHOLD_METERS } from '@/constants/values';
+import { withTimeout } from '@/services/locationService';
+import { getAlarmRadius } from '@/utils/alarmLogic';
+import MapAttribution from '@/components/map/MapAttribution';
 import type { Alarm } from '@/models/Alarm';
 
 /**
@@ -45,6 +47,7 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
     latitude: number;
     longitude: number;
   } | null>(null);
+  const [locating, setLocating] = useState(true);
   const [centerCoord, setCenterCoord] = useState<{ latitude: number; longitude: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [existingAlarms, setExistingAlarms] = useState<Alarm[]>([]);
@@ -60,24 +63,30 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
   }, []);
 
   useEffect(() => {
+    // Load existing alarms to show on map
+    loadAlarms().then((alarms) => {
+      if (isMounted.current) setExistingAlarms(alarms);
+    });
+
+    // The map always opens, even without permission or a GPS fix
     (async () => {
-      const { status } = await Location.requestForegroundPermissionsAsync();
+      let coords = null;
+      try {
+        const { status } = await Location.requestForegroundPermissionsAsync();
+        if (status === 'granted') {
+          if (isMounted.current) setLocationPermissionGranted(true);
+          const loc =
+            (await withTimeout(Location.getCurrentPositionAsync({}), 8000)) ??
+            (await Location.getLastKnownPositionAsync());
+          if (loc) coords = { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
+        }
+      } catch (e) {
+        console.warn('[MapPicker] Failed to get location', e);
+      }
       if (!isMounted.current) return;
-      if (status !== 'granted') return;
-      setLocationPermissionGranted(true);
-      const loc = await Location.getCurrentPositionAsync({});
-      if (!isMounted.current) return;
-      const coords = {
-        latitude: loc.coords.latitude,
-        longitude: loc.coords.longitude,
-      };
       setCurrentLocation(coords);
       setCenterCoord(coords);
-
-      // Load existing alarms to show on map
-      const alarms = await loadAlarms();
-      if (!isMounted.current) return;
-      setExistingAlarms(alarms);
+      setLocating(false);
     })();
   }, []);
 
@@ -145,14 +154,21 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
     });
   };
 
-  if (!currentLocation) {
+  if (locating) {
     return (
       <View style={styles.loader}>
+        {onClose && (
+          <TouchableOpacity style={[styles.closeBtn, styles.loaderClose]} onPress={onClose}>
+            <Text style={styles.closeBtnText}>✕</Text>
+          </TouchableOpacity>
+        )}
         <ActivityIndicator size="large" color="#3b82f6" />
         <Text style={styles.loaderText}>Getting your location...</Text>
       </View>
     );
   }
+
+  const initialCenter = currentLocation ?? DEFAULT_MAP_CENTER;
 
   return (
     <View style={styles.container}>
@@ -162,19 +178,19 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
         style={styles.map}
         logo={false}
         attribution={false}
-        mapStyle={MAP_STYLE as any}
+        mapStyle={MAP_STYLE}
         onRegionWillChange={handleRegionWillChange}
         onRegionDidChange={handleRegionDidChange}
       >
         <Camera
           ref={cameraRef}
           initialViewState={{
-            center: [currentLocation.longitude, currentLocation.latitude],
-            zoom: 16,
+            center: [initialCenter.longitude, initialCenter.latitude],
+            zoom: currentLocation ? 16 : 11,
           }}
         />
         {/* User location — only after permission to avoid native SIGSEGV */}
-        {locationPermissionGranted && <UserLocation visible={true} />}
+        {locationPermissionGranted && <UserLocation />}
 
         {/* Geofence circles — Active alarms (green) */}
         {(() => {
@@ -184,7 +200,7 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
             type: 'FeatureCollection' as const,
             features: activeAlarms.map(a => createCirclePolygon(
               [a.coords.longitude, a.coords.latitude],
-              (a as any).radius || PROXIMITY_THRESHOLD_METERS
+              getAlarmRadius(a)
             )),
           };
           return (
@@ -203,7 +219,7 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
             type: 'FeatureCollection' as const,
             features: disabledAlarms.map(a => createCirclePolygon(
               [a.coords.longitude, a.coords.latitude],
-              (a as any).radius || PROXIMITY_THRESHOLD_METERS
+              getAlarmRadius(a)
             )),
           };
           return (
@@ -218,7 +234,7 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
         {existingAlarms.map((alarm) => {
           if (!alarm.coords?.latitude || !alarm.coords?.longitude) return null;
           return (
-            <ViewAnnotation
+            <Marker
               key={`picker-alarm-${alarm.id}`}
               id={`picker-alarm-${alarm.id}`}
               lngLat={[alarm.coords.longitude, alarm.coords.latitude]}
@@ -231,7 +247,7 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
               ]} />
               <Text style={styles.alarmMarkerLabel}>{alarm.title}</Text>
             </View>
-          </ViewAnnotation>
+          </Marker>
           );
         })}
       </Map>
@@ -260,14 +276,20 @@ export default function MapPicker({ onSelect, onClose }: MapPickerProps) {
         )}
         <View style={styles.topTitle}>
           <Text style={styles.topTitleText}>Pick Destination</Text>
-          <Text style={styles.topSubtext}>Move the map to position the pin</Text>
+          <Text style={styles.topSubtext}>
+            {currentLocation ? 'Move the map to position the pin' : 'Your location is unavailable. Move the map to your destination.'}
+          </Text>
         </View>
       </View>
 
+      <MapAttribution style={{ left: 8, bottom: 172 }} />
+
       {/* My location button */}
-      <TouchableOpacity style={styles.myLocationBtn} onPress={handleSnapToUser}>
-        <Text style={styles.myLocationText}>📍</Text>
-      </TouchableOpacity>
+      {currentLocation && (
+        <TouchableOpacity style={styles.myLocationBtn} onPress={handleSnapToUser}>
+          <Text style={styles.myLocationText}>📍</Text>
+        </TouchableOpacity>
+      )}
 
       {/* Bottom bar with coordinates + confirm */}
       <View style={styles.bottomBar}>
@@ -307,6 +329,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     backgroundColor: '#f8fafc',
+  },
+  loaderClose: {
+    position: 'absolute',
+    top: 48,
+    left: 16,
   },
   loaderText: {
     marginTop: 12,

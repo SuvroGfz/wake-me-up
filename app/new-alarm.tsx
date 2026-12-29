@@ -1,5 +1,5 @@
 // app/new-alarm.tsx
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useState, useEffect, useRef } from 'react';
 import {
     View,
     Text,
@@ -9,12 +9,18 @@ import {
     Modal,
     StyleSheet,
     Alert,
+    Linking,
     ActivityIndicator,
+    BackHandler,
 } from 'react-native';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import MapPicker from '@/components/map/MapPicker';
-import { addAlarm, getAlarmById, updateAlarm } from '@/services/alarmService';
-import { AlarmTone, Coordinates } from '@/models/Alarm';
+import { addAlarm, editAlarm, getAlarmById, setAlarmActive } from '@/services/alarmService';
+import { startBackgroundLocationTracking } from '@/background/startLocationTracking';
+import { formatDistance } from '@/services/locationService';
+import { getAlarmRadius } from '@/utils/alarmLogic';
+import { ALARM_RADIUS_OPTIONS, DEFAULT_ALARM_RADIUS_METERS, INSIDE_AREA_MESSAGE } from '@/constants/values';
+import { Alarm, AlarmTone, Coordinates } from '@/models/Alarm';
 import { alarmToneLabels } from '@/assets/audio/alarm-tones';
 import { playPreviewTone, stopPreviewTone } from '@/services/audioService';
 import { BatteryOptimizationModal } from '@/components/BatteryOptimizationModal';
@@ -22,6 +28,7 @@ import { hasBatterySetupCompleted } from '@/services/batteryOptimizationService'
 
 export default function NewAlarmScreen() {
     const router = useRouter();
+    const navigation = useNavigation();
     const params = useLocalSearchParams();
     const editId = params.editId as string | undefined;
 
@@ -29,6 +36,7 @@ export default function NewAlarmScreen() {
     const [selectedCoords, setSelectedCoords] = useState<Coordinates | null>(null);
     const [manualInput, setManualInput] = useState('');
     const [selectedTone, setSelectedTone] = useState<AlarmTone>('alarm1');
+    const [radius, setRadius] = useState(DEFAULT_ALARM_RADIUS_METERS);
     const [mapVisible, setMapVisible] = useState(false);
     const [loading, setLoading] = useState(false);
     const [initialLoading, setInitialLoading] = useState(!!editId);
@@ -58,6 +66,7 @@ export default function NewAlarmScreen() {
             setTitle(alarm.title);
             setSelectedCoords(alarm.coords);
             setSelectedTone(alarm.tone);
+            setRadius(getAlarmRadius(alarm));
         } catch (e) {
             Alert.alert('Error', 'Failed to load alarm');
             router.back();
@@ -77,17 +86,73 @@ export default function NewAlarmScreen() {
             return;
         }
 
-        const [latStr, lngStr] = manualInput.split(',');
-        const lat = Number(latStr);
-        const lng = Number(lngStr);
+        const parts = manualInput.split(',').map((part) => part.trim());
+        const [lat, lng] = parts.map(Number);
+        const valid = parts.length === 2 && parts.every(Boolean) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
 
-        if (isNaN(lat) || isNaN(lng)) {
+        if (!valid) {
             Alert.alert('Invalid Coordinates', 'Enter values like: 40.7128,-74.0060');
             return;
         }
 
         setSelectedCoords({ latitude: lat, longitude: lng });
         Alert.alert('Coordinates Set', 'Using manual coordinates.');
+    };
+
+    const savedAlarm = useRef<Alarm | null>(null);
+    const closeOnFocus = useRef(false);
+
+    // Close this screen, or do it later if a ringing alarm is on top of it now
+    const close = () => {
+        if (navigation.isFocused()) router.back();
+        else closeOnFocus.current = true;
+    };
+    useFocusEffect(useCallback(() => {
+        if (closeOnFocus.current) router.back();
+    }, [router]));
+
+    // Saving can take a few seconds; leaving meanwhile would close the wrong screen afterwards
+    useEffect(() => {
+        if (!loading) return;
+        const subscription = BackHandler.addEventListener('hardwareBackPress', () => true);
+        return () => subscription.remove();
+    }, [loading]);
+
+    const askToTurnOn = () => new Promise<boolean>((resolve) => {
+        Alert.alert('This alarm is off', 'Your changes are saved. Turn the alarm on for your next trip?', [
+            { text: 'Keep off', style: 'cancel', onPress: () => resolve(false) },
+            { text: 'Turn on', onPress: () => resolve(true) },
+        ], { cancelable: false });
+    });
+
+    // Confirm the save, and say so if the alarm would not ring as expected
+    const finishSave = async () => {
+        let alarm = savedAlarm.current;
+        if (alarm && !alarm.active) {
+            if (!(await askToTurnOn())) return close();
+            alarm = await setAlarmActive(alarm.id, true).catch(() => null);
+            if (!alarm) {
+                Alert.alert('Error', 'Your changes are saved, but the alarm could not be turned on.');
+                return close();
+            }
+        }
+
+        const tracking = await startBackgroundLocationTracking();
+        if (!tracking.success) {
+            Alert.alert(
+                'Alarm saved, but it cannot ring yet',
+                'WakeMeUp needs location access set to "Allow all the time" to wake you.',
+                [
+                    { text: 'Later', style: 'cancel' },
+                    { text: 'Open Settings', onPress: () => Linking.openSettings() },
+                ]
+            );
+        } else if (alarm?.needsExit) {
+            Alert.alert('Alarm saved', INSIDE_AREA_MESSAGE);
+        } else {
+            Alert.alert('Alarm saved', `It will ring within ${formatDistance(radius)} of your destination.`);
+        }
+        close();
     };
 
     const handleSave = async () => {
@@ -104,30 +169,19 @@ export default function NewAlarmScreen() {
         setLoading(true);
 
         try {
-            if (editId) {
-                await updateAlarm(editId, {
-                    title: title.trim(),
-                    coords: selectedCoords,
-                    tone: selectedTone,
-                });
-                Alert.alert('Success', 'Alarm updated successfully');
-                router.back();
-            } else {
-                await addAlarm(title.trim(), selectedCoords, selectedTone);
-                
-                const isSetupComplete = await hasBatterySetupCompleted();
-                if (!isSetupComplete) {
-                    setShowBatteryModal(true);
-                } else {
-                    Alert.alert('Success', 'Alarm created successfully');
-                    router.back();
-                }
-            }
+            const input = { title: title.trim(), coords: selectedCoords, tone: selectedTone, radius };
+            const alarm = editId ? await editAlarm(editId, input) : await addAlarm(input);
+            if (!alarm) throw new Error('Alarm not found');
+            savedAlarm.current = alarm;
         } catch (e) {
             Alert.alert('Error', 'Failed to save alarm');
-        } finally {
             setLoading(false);
+            return;
         }
+
+        // Stays in the loading state until the screen closes, so the alarm cannot be saved twice
+        if (!editId && !(await hasBatterySetupCompleted())) setShowBatteryModal(true);
+        else await finishSave();
     };
 
     if (initialLoading) {
@@ -142,7 +196,7 @@ export default function NewAlarmScreen() {
         <View style={styles.container}>
             {/* Header */}
             <View style={styles.header}>
-                <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+                <TouchableOpacity onPress={() => router.back()} style={styles.backButton} disabled={loading}>
                     <Text style={styles.backText}>← Back</Text>
                 </TouchableOpacity>
                 <Text style={styles.title}>{editId ? 'Edit Alarm' : 'New Alarm'}</Text>
@@ -208,6 +262,25 @@ export default function NewAlarmScreen() {
                     </TouchableOpacity>
                 </View>
 
+                {/* Trigger Distance */}
+                <View style={styles.section}>
+                    <Text style={styles.label}>Wake me within</Text>
+                    <View style={styles.radiusRow}>
+                        {ALARM_RADIUS_OPTIONS.map((option) => (
+                            <TouchableOpacity
+                                key={option}
+                                style={[styles.radiusOption, radius === option && styles.toneOptionSelected]}
+                                onPress={() => setRadius(option)}
+                            >
+                                <Text style={[styles.toneText, radius === option && styles.toneTextSelected]}>
+                                    {formatDistance(option)}
+                                </Text>
+                            </TouchableOpacity>
+                        ))}
+                    </View>
+                    <Text style={styles.radiusHint}>Choose a longer distance for fast buses and trains.</Text>
+                </View>
+
                 {/* Alarm Tone Selection */}
                 <View style={styles.section}>
                     <Text style={styles.label}>Alarm Tone</Text>
@@ -263,8 +336,7 @@ export default function NewAlarmScreen() {
                 visible={showBatteryModal} 
                 onClose={() => {
                     setShowBatteryModal(false);
-                    Alert.alert('Success', 'Alarm created successfully');
-                    router.back();
+                    finishSave();
                 }} 
             />
         </View>
@@ -329,6 +401,18 @@ const styles = StyleSheet.create({
         color: '#075985',
         fontFamily: 'monospace',
     },
+
+    radiusRow: { flexDirection: 'row', gap: 8 },
+    radiusOption: {
+        flex: 1,
+        backgroundColor: '#ffffff',
+        borderWidth: 1,
+        borderColor: '#d1d5db',
+        borderRadius: 12,
+        paddingVertical: 14,
+        alignItems: 'center',
+    },
+    radiusHint: { fontSize: 14, color: '#6b7280', marginTop: 8 },
 
     toneOption: {
         backgroundColor: '#ffffff',

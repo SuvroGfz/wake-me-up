@@ -2,8 +2,11 @@ import { Platform } from 'react-native';
 import * as Battery from 'expo-battery';
 import * as IntentLauncher from 'expo-intent-launcher';
 import * as Device from 'expo-device';
+import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { BATTERY_SETUP_COMPLETE_KEY } from '../constants/values';
+
+const ANDROID_PACKAGE = Constants.expoConfig?.android?.package ?? 'suvro.gfz.wakemeup';
 
 export const isBatteryOptimized = async (): Promise<boolean> => {
   if (Platform.OS !== 'android') return false;
@@ -18,9 +21,17 @@ export const isBatteryOptimized = async (): Promise<boolean> => {
 export const requestBatteryOptimizationExemption = async (): Promise<void> => {
   if (Platform.OS !== 'android') return;
   try {
-    await IntentLauncher.startActivityAsync(IntentLauncher.ActivityAction.IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+    // One-tap system dialog for this app
+    await IntentLauncher.startActivityAsync(IntentLauncher.ActivityAction.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, {
+      data: `package:${ANDROID_PACKAGE}`,
+    });
   } catch (error) {
-    console.warn('Could not open battery settings:', error);
+    console.warn('Battery dialog not available, opening the settings list:', error);
+    try {
+      await IntentLauncher.startActivityAsync(IntentLauncher.ActivityAction.IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+    } catch (settingsError) {
+      console.warn('Could not open battery settings:', settingsError);
+    }
   }
 };
 
@@ -41,7 +52,7 @@ export const openOEMBatterySettings = async (): Promise<boolean> => {
     if (manufacturer === 'samsung') {
       await IntentLauncher.startActivityAsync(IntentLauncher.ActivityAction.APPLICATION_DETAILS_SETTINGS, {
         // Fallback to app details for Samsung
-        data: 'package:com.wakemeup' // Assuming a default, though dynamic is better
+        data: `package:${ANDROID_PACKAGE}`
       });
       return true;
     }

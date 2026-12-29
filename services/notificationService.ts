@@ -4,19 +4,18 @@ import notifee, {
     AndroidImportance,
     AndroidCategory,
     AndroidFlags,
+    AndroidVisibility,
 } from '@notifee/react-native';
-import {Platform} from 'react-native';
-import {Alarm} from '@/models/Alarm';
-import {
-    ALARM_NOTIFICATION_CHANNEL,
-    STOP_ALARM_ACTION
-} from '@/constants/values';
+import { Platform } from 'react-native';
+import { Alarm } from '@/models/Alarm';
+import { ALARM_NOTIFICATION_CHANNEL, STOP_ALARM_ACTION } from '@/constants/values';
 
-// Notifee channel ID for full-screen alarms
-const NOTIFEE_ALARM_CHANNEL = 'full-screen-alarms';
+const ALARM_CATEGORY = 'alarm-triggered';
+// Notifee rejects patterns containing 0 or with an odd number of values.
+const VIBRATION_PATTERN = [300, 400, 300, 400];
 
 /**
- * Setup notification channel for Android (expo-notifications — used for non-alarm notifications)
+ * Setup notification channel for Android (expo-notifications, used only as a fallback)
  */
 export const setupNotificationChannel = async (): Promise<void> => {
     if (Platform.OS === 'android') {
@@ -38,7 +37,13 @@ export const setupNotificationChannel = async (): Promise<void> => {
  * Setup notification categories with actions
  */
 export const setupNotificationCategories = async (): Promise<void> => {
-    await Notifications.setNotificationCategoryAsync('alarm-triggered', [
+    if (Platform.OS === 'ios') {
+        await notifee.setNotificationCategories([
+            { id: ALARM_CATEGORY, actions: [{ id: STOP_ALARM_ACTION, title: '🛑 Stop Alarm', destructive: true }] },
+        ]);
+        return;
+    }
+    await Notifications.setNotificationCategoryAsync(ALARM_CATEGORY, [
         {
             identifier: STOP_ALARM_ACTION,
             buttonTitle: '🛑 Stop Alarm',
@@ -50,88 +55,85 @@ export const setupNotificationCategories = async (): Promise<void> => {
     ]);
 };
 
-/**
- * Send alarm triggered notification via Notifee (full-screen intent for lock screen)
- */
-export const sendAlarmNotification = async (alarm: Alarm): Promise<string> => {
-    // Create the Notifee channel (idempotent — safe to call every time)
+const sendFullScreenNotification = async (alarm: Alarm, withSound: boolean): Promise<void> => {
+    // Android fixes a channel's sound when it is created, so silent and audible need separate channels.
     const channelId = await notifee.createChannel({
-        id: NOTIFEE_ALARM_CHANNEL,
-        name: 'Full Screen Alarms',
+        id: withSound ? 'full-screen-alarms-sound' : 'full-screen-alarms',
+        name: withSound ? 'Full Screen Alarms (backup sound)' : 'Full Screen Alarms',
         importance: AndroidImportance.HIGH,
+        visibility: AndroidVisibility.PUBLIC,
         bypassDnd: true,
         vibration: true,
-        vibrationPattern: [300, 400, 300, 400],
+        vibrationPattern: VIBRATION_PATTERN,
         lights: true,
         lightColor: '#dc2626',
+        ...(withSound ? { sound: 'default' } : {}),
     });
 
-    const notificationId = await notifee.displayNotification({
+    await notifee.displayNotification({
         title: `🚨 ${alarm.title}`,
-        body: `Wake up! You've reached your destination!`,
-        data: {
-            alarmId: alarm.id,
-            type: 'location_alarm_triggered',
-        },
+        body: `Wake up! You're close to your destination.`,
+        data: { alarmId: alarm.id, type: 'location_alarm_triggered' },
+        ios: { categoryId: ALARM_CATEGORY, ...(withSound ? { sound: 'default' } : {}) },
         android: {
             channelId,
             category: AndroidCategory.ALARM,
+            visibility: AndroidVisibility.PUBLIC,
             fullScreenAction: {
                 id: 'default',
                 launchActivity: 'default', // Launches MainActivity (with showWhenLocked)
             },
-            ongoing: true,              // Cannot be swiped away
+            ongoing: true,      // Cannot be swiped away
+            autoCancel: false,  // Stays until the alarm is stopped
             flags: [AndroidFlags.FLAG_INSISTENT],
+            loopSound: withSound,
             importance: AndroidImportance.HIGH,
-            pressAction: {
-                id: 'default',
-                launchActivity: 'default',
-            },
+            pressAction: { id: 'default', launchActivity: 'default' },
+            actions: [{ title: '🛑 Stop Alarm', pressAction: { id: STOP_ALARM_ACTION } }],
         },
     });
-
-    return notificationId;
 };
 
 /**
- * Cancel a specific notification
+ * Show the alarm notification. Falls back to a plain notification if the
+ * full-screen one fails. Never throws; returns whether anything was shown.
  */
-export const cancelNotification = async (notificationId: string): Promise<void> => {
-    await Notifications.dismissNotificationAsync(notificationId);
+export const sendAlarmNotification = async (
+    alarm: Alarm,
+    { withSound }: { withSound: boolean }
+): Promise<boolean> => {
+    try {
+        await sendFullScreenNotification(alarm, withSound);
+        return true;
+    } catch (error) {
+        console.error('[Notifications] Full-screen notification failed:', error);
+    }
+
+    try {
+        await Notifications.scheduleNotificationAsync({
+            content: {
+                title: `🚨 ${alarm.title}`,
+                body: `Wake up! You're close to your destination.`,
+                data: { alarmId: alarm.id, type: 'location_alarm_triggered' },
+                categoryIdentifier: ALARM_CATEGORY,
+                sticky: true,
+                priority: Notifications.AndroidNotificationPriority.MAX,
+            },
+            trigger: Platform.OS === 'android' ? { channelId: ALARM_NOTIFICATION_CHANNEL } : null,
+        });
+        return true;
+    } catch (error) {
+        console.error('[Notifications] Fallback notification failed:', error);
+        return false;
+    }
 };
 
 /**
  * Cancel all notifications (both expo-notifications and notifee)
  */
 export const cancelAllNotifications = async (): Promise<void> => {
-    await Notifications.dismissAllNotificationsAsync();
-    await notifee.cancelAllNotifications();
-};
-
-/**
- * Schedule a persistent notification for ongoing alarm (expo-notifications)
- */
-export const showPersistentAlarmNotification = async (alarm: Alarm): Promise<string> => {
-    return await Notifications.scheduleNotificationAsync({
-        content: {
-            title: `🔔 ${alarm.title} - RINGING`,
-            body: 'Tap to open or use Stop Alarm button',
-            data: {
-                alarmId: alarm.id,
-                type: 'alarm_active',
-                persistent: true,
-            },
-            sound: false, // sound handled by audioService
-            categoryIdentifier: 'alarm-triggered',
-            // Android-specific options must go under `android` object
-            android: {
-                channelId: ALARM_NOTIFICATION_CHANNEL,
-                priority: Notifications.AndroidNotificationPriority.MAX,
-                sticky: true,       // keep notification visible
-                autoCancel: false,  // do not auto dismiss
-                vibrationPattern: [300, 400, 300, 400], // supplemental — audioService handles vibration
-            }
-        },
-        trigger: null
-    });
+    await Promise.allSettled([
+        Notifications.dismissAllNotificationsAsync(),
+        notifee.cancelAllNotifications(),
+    ]);
 };

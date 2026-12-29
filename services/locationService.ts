@@ -65,6 +65,47 @@ export const getCurrentLocation = async (): Promise<Coordinates | null> => {
 };
 
 /**
+ * Resolve with null if the promise takes too long or fails
+ */
+export const withTimeout = async <T>(promise: Promise<T>, ms: number): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+    });
+    try {
+        return await Promise.race([promise.catch(() => null), timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
+/**
+ * Get a recent location quickly, or null. Never asks for permission or waits long.
+ */
+export const getRecentLocation = async (): Promise<Coordinates | null> => {
+    try {
+        const { granted } = await Location.getForegroundPermissionsAsync();
+        if (!granted) return null;
+
+        const location =
+            (await Location.getLastKnownPositionAsync({ maxAge: 30_000, requiredAccuracy: 200 })) ??
+            (await withTimeout(
+                Location.getCurrentPositionAsync({
+                    accuracy: Location.Accuracy.Balanced,
+                    mayShowUserSettingsDialog: false,
+                }),
+                5000
+            ));
+        return location
+            ? { latitude: location.coords.latitude, longitude: location.coords.longitude }
+            : null;
+    } catch (error) {
+        console.warn('[LocationService] No recent location:', error);
+        return null;
+    }
+};
+
+/**
  * Calculate distance between two coordinates
  */
 export const calculateDistance = (
@@ -81,7 +122,7 @@ export const formatDistance = (meters: number): string => {
     if (meters < 1000) {
         return `${Math.round(meters)}m`;
     }
-    return `${(meters / 1000).toFixed(2)}km`;
+    return `${Number((meters / 1000).toFixed(2))}km`;
 };
 
 /**

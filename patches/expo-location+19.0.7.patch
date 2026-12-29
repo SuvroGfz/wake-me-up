@@ -1,0 +1,530 @@
+diff --git a/node_modules/expo-location/android/src/main/java/expo/modules/location/services/LocationTaskService.kt b/node_modules/expo-location/android/src/main/java/expo/modules/location/services/LocationTaskService.kt
+index 80647ab..a224e48 100644
+--- a/node_modules/expo-location/android/src/main/java/expo/modules/location/services/LocationTaskService.kt
++++ b/node_modules/expo-location/android/src/main/java/expo/modules/location/services/LocationTaskService.kt
+@@ -12,12 +12,15 @@ import android.graphics.Color
+ import android.os.Binder
+ import android.os.Build
+ import android.os.Bundle
++import android.os.Handler
+ import android.os.IBinder
++import android.os.Looper
++import android.util.Log
+ 
+ class LocationTaskService : Service() {
+   private var mChannelId: String? = null
+   private var mKillService = false
+-  private lateinit var mParentContext: Context
++  private var mLastStartId = 0
+   private val mServiceId = sServiceId++
+   private val mBinder: IBinder = ServiceBinder()
+ 
+@@ -30,25 +33,53 @@ class LocationTaskService : Service() {
+     return mBinder
+   }
+ 
++  // WakeMeUp patch: the service promotes itself here instead of waiting for a binder call from
++  // the task consumer, which does not exist yet when Android restarts the service after a kill.
++  // It is sticky because Android restarts a START_REDELIVER_INTENT service only after twice the
++  // time it had been running, which could be hours. A sticky one is back in about a second, but
++  // with a null intent, so its options are read from storage.
+   @TargetApi(26)
+-  override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
+-    val extras = intent.extras
+-    if (extras != null) {
+-      mChannelId = extras.getString("appId") + ":" + extras.getString("taskName")
+-      mKillService = extras.getBoolean("killService", false)
++  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++    mLastStartId = startId
++    val options = intent?.extras ?: loadOptions(this)
++    if (options == null) {
++      stopSelf(startId)
++      return START_NOT_STICKY
+     }
+-    return START_REDELIVER_INTENT
++    mChannelId = options.getString("appId") + ":" + options.getString("taskName")
++    mKillService = options.getBoolean("killServiceOnDestroy", false)
++
++    try {
++      startForeground(options)
++      instance = this
++      isActive = true
++    } catch (e: Exception) {
++      // Not allowed right now (e.g. permission removed). The next task event tries again.
++      Log.w(TAG, "Could not enter the foreground", e)
++      isActive = false
++      stopSelf(startId)
++      return START_NOT_STICKY
++    }
++    if (stopRequested) {
++      stop()
++      return START_NOT_STICKY
++    }
++    return START_STICKY
+   }
+ 
+-  fun setParentContext(context: Context) {
+-    // Background location logic is still outside LocationTaskService,
+-    // so we have to save parent context in order to make sure it won't be destroyed by the OS.
+-    mParentContext = context
++  override fun onDestroy() {
++    if (instance === this) {
++      instance = null
++      isActive = false
++    }
++    super.onDestroy()
+   }
+ 
+   fun stop() {
++    isActive = false
+     stopForeground(true)
+-    stopSelf()
++    // Using the start id keeps the service alive when a newer start is already on its way.
++    stopSelf(mLastStartId)
+   }
+ 
+   override fun onTaskRemoved(rootIntent: Intent) {
+@@ -58,7 +89,7 @@ class LocationTaskService : Service() {
+     }
+   }
+ 
+-  fun startForeground(serviceOptions: Bundle) {
++  private fun startForeground(serviceOptions: Bundle) {
+     val notification = buildServiceNotification(serviceOptions)
+     startForeground(mServiceId, notification)
+   }
+@@ -80,7 +111,7 @@ class LocationTaskService : Service() {
+       builder.setColorized(false)
+     }
+ 
+-    mParentContext.packageManager.getLaunchIntentForPackage(mParentContext.packageName)?.let {
++    packageManager.getLaunchIntentForPackage(packageName)?.let {
+       it.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+       // We're defaulting to the behaviour prior API 31 (mutable) even though Android recommends immutability
+       val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+@@ -115,6 +146,69 @@ class LocationTaskService : Service() {
+   } //endregion
+ 
+   companion object {
++    private const val TAG = "LocationTaskService"
++    private const val PREFERENCES_NAME = "LocationTaskService"
++    private val STRING_OPTIONS = listOf("appId", "taskName", "notificationTitle", "notificationBody", "notificationColor")
+     private var sServiceId = 481756
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private var instance: LocationTaskService? = null
++    private var stopRequested = false
++
++    /** Whether the service is in the foreground, or Android has accepted the request to start it. */
++    @Volatile
++    var isActive = false
++      private set
++
++    /**
++     * Starts the service, or updates its notification. Returns false if Android does not allow it now.
++     */
++    fun start(context: Context, appScopeKey: String, taskName: String, serviceOptions: Bundle): Boolean {
++      val options = Bundle(serviceOptions).apply {
++        putString("appId", appScopeKey)
++        putString("taskName", taskName)
++      }
++      saveOptions(context, options)
++      val intent = Intent(context, LocationTaskService::class.java).putExtras(options)
++      // Queued before the start, because onStartCommand reads it on the main thread.
++      runOnMain { stopRequested = false }
++      isActive = true
++      return try {
++        context.startForegroundService(intent)
++        true
++      } catch (e: Exception) {
++        // Android 12+ limits starting foreground services from the background.
++        Log.w(TAG, "Foreground service cannot be started now", e)
++        isActive = instance != null
++        false
++      }
++    }
++
++    fun stop() = runOnMain {
++      // Stopping before onStartCommand has run would crash the app, so a pending start stops itself.
++      stopRequested = true
++      instance?.stop()
++    }
++
++    private fun saveOptions(context: Context, options: Bundle) {
++      val editor = context.getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE).edit()
++      STRING_OPTIONS.forEach { editor.putString(it, options.getString(it)) }
++      editor.putBoolean("killServiceOnDestroy", options.getBoolean("killServiceOnDestroy", false))
++      editor.apply()
++    }
++
++    private fun loadOptions(context: Context): Bundle? {
++      val saved = context.getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
++      if (!saved.contains("taskName")) {
++        return null
++      }
++      return Bundle().apply {
++        STRING_OPTIONS.forEach { putString(it, saved.getString(it, null)) }
++        putBoolean("killServiceOnDestroy", saved.getBoolean("killServiceOnDestroy", false))
++      }
++    }
++
++    private fun runOnMain(block: () -> Unit) {
++      if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
++    }
+   }
+ }
+diff --git a/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/GeofencingTaskConsumer.kt b/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/GeofencingTaskConsumer.kt
+index cafc11b..e2d9671 100644
+--- a/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/GeofencingTaskConsumer.kt
++++ b/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/GeofencingTaskConsumer.kt
+@@ -19,9 +19,9 @@ import expo.modules.interfaces.taskManager.TaskConsumerInterface
+ import expo.modules.interfaces.taskManager.TaskInterface
+ import expo.modules.interfaces.taskManager.TaskManagerUtilsInterface
+ import expo.modules.location.GeofencingException
+-import expo.modules.location.LocationHelpers
+ import expo.modules.location.records.GeofencingRegionState
+ import expo.modules.location.LocationModule
++import expo.modules.location.services.LocationTaskService
+ import java.util.UUID
+ 
+ class GeofencingTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsInterface?) : TaskConsumer(context, taskManagerUtils), TaskConsumerInterface {
+@@ -85,7 +85,13 @@ class GeofencingTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtil
+         data.putInt("eventType", eventType)
+         data.putPersistableBundle("region", it)
+         val context = context.applicationContext
+-        taskManagerUtils.scheduleJob(context, mTask, listOf(data))
++        if (LocationTaskService.isActive) {
++          // WakeMeUp patch: run now, as in LocationTaskConsumer, because Doze holds jobs back.
++          val releaseWakeLock = TaskWakeLock.acquire(context)
++          mTask?.execute(toTaskData(data), null) { releaseWakeLock() }
++        } else {
++          taskManagerUtils.scheduleJob(context, mTask, listOf(data))
++        }
+       }
+     }
+   }
+@@ -95,13 +101,7 @@ class GeofencingTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtil
+ 
+     val data = taskManagerUtils.extractDataFromJobParams(params)
+     for (item in data) {
+-      val bundle = Bundle()
+-      val region = Bundle()
+-      region.putAll(item.getPersistableBundle("region"))
+-      bundle.putInt("eventType", item.getInt("eventType"))
+-      bundle.putBundle("region", region)
+-
+-      task.execute(bundle, null) { jobService.jobFinished(params, false) }
++      task.execute(toTaskData(item), null) { jobService.jobFinished(params, false) }
+     }
+ 
+     // Returning `true` indicates that the job is still running, but in async mode.
+@@ -109,18 +109,25 @@ class GeofencingTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtil
+     return true
+   }
+ 
++  private fun toTaskData(item: PersistableBundle): Bundle {
++    val region = Bundle()
++    region.putAll(item.getPersistableBundle("region"))
++    return Bundle().apply {
++      putInt("eventType", item.getInt("eventType"))
++      putBundle("region", region)
++    }
++  }
++
+   //endregion
+   //region helpers
+   private fun startGeofencing() {
+-    val context = context ?: run {
++    if (context == null) {
+       Log.w(TAG, "The context has been abandoned")
+       return
+     }
+ 
+-    if (!LocationHelpers.isAnyProviderAvailable(context)) {
+-      Log.w(TAG, "There is no location provider available")
+-      return
+-    }
++    // WakeMeUp patch: carry on even while location is switched off, because geofences registered
++    // earlier still report here and need the list of regions below.
+     mRegions = HashMap()
+     mGeofencingList = ArrayList()
+ 
+diff --git a/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/LocationTaskConsumer.kt b/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/LocationTaskConsumer.kt
+index e659285..159c898 100644
+--- a/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/LocationTaskConsumer.kt
++++ b/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/LocationTaskConsumer.kt
+@@ -1,25 +1,23 @@
+ package expo.modules.location.taskConsumers
+ 
++import android.Manifest
+ import android.app.PendingIntent
+ import android.app.job.JobParameters
+ import android.app.job.JobService
+-import android.content.ComponentName
+ import android.content.Context
+ import android.content.Intent
+-import android.content.ServiceConnection
++import android.content.pm.PackageManager
+ import android.location.Location
+ import android.os.Build
+ import android.os.Bundle
+-import android.os.IBinder
+ import android.os.PersistableBundle
++import android.os.SystemClock
+ import android.util.Log
+ import com.google.android.gms.location.FusedLocationProviderClient
+ import com.google.android.gms.location.LocationRequest
+ import com.google.android.gms.location.LocationResult
+ import com.google.android.gms.location.LocationServices
+ import expo.modules.core.MapHelper
+-import expo.modules.core.arguments.MapArguments
+-import expo.modules.core.arguments.ReadableArguments
+ import expo.modules.core.interfaces.Arguments
+ import expo.modules.core.interfaces.LifecycleEventListener
+ import expo.modules.interfaces.taskManager.TaskConsumer
+@@ -32,13 +30,11 @@ import expo.modules.location.LocationHelpers
+ import expo.modules.location.records.LocationOptions
+ import expo.modules.location.records.LocationResponse
+ import expo.modules.location.services.LocationTaskService
+-import expo.modules.location.services.LocationTaskService.ServiceBinder
+ import kotlin.math.abs
+ 
+ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsInterface?) : TaskConsumer(context, taskManagerUtils), TaskConsumerInterface, LifecycleEventListener {
+   private var mTask: TaskInterface? = null
+   private var mPendingIntent: PendingIntent? = null
+-  private var mService: LocationTaskService? = null
+   private var mLocationRequest: LocationRequest? = null
+   private var mLastReportedLocation: Location? = null
+   private var mDeferredDistance = 0.0
+@@ -79,7 +75,10 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+   }
+ 
+   override fun didReceiveBroadcast(intent: Intent) {
+-    mTask ?: return
++    val currentTask = mTask ?: return
++    if (!LocationTaskService.isActive && shouldUseForegroundService(currentTask.options)) {
++      maybeStartForegroundService()
++    }
+     val result = LocationResult.extractResult(intent)
+     if (result != null) {
+       val locations = result.locations
+@@ -88,7 +87,8 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+     } else {
+       try {
+         mLocationClient.lastLocation.addOnCompleteListener { task ->
+-          task.result?.let {
++          // WakeMeUp patch: an old last location could ring an alarm for a place left long ago.
++          task.takeIf { it.isSuccessful }?.result?.takeIf(::isRecent)?.let {
+             deferLocations(listOf(it))
+             maybeReportDeferredLocations()
+           }
+@@ -100,7 +100,19 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+   }
+ 
+   override fun didExecuteJob(jobService: JobService, params: JobParameters): Boolean {
+-    val data = taskManagerUtils.extractDataFromJobParams(params)
++    executeTaskWithLocationBundles(toLocationBundles(taskManagerUtils.extractDataFromJobParams(params))) {
++      jobService.jobFinished(params, false)
++    }
++
++    // Returning `true` indicates that the job is still running, but in async mode.
++    // In that case we're obligated to call `jobService.jobFinished` as soon as the async block finishes.
++    return true
++  }
++
++  private fun isRecent(location: Location): Boolean =
++    SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos < MAX_LAST_LOCATION_AGE_NS
++
++  private fun toLocationBundles(data: List<PersistableBundle?>): ArrayList<Bundle> {
+     val locationBundles = ArrayList<Bundle>()
+     for (persistableLocationBundle in data) {
+       val locationBundle = Bundle()
+@@ -112,11 +124,7 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+         locationBundles.add(locationBundle)
+       }
+     }
+-    executeTaskWithLocationBundles(locationBundles) { jobService.jobFinished(params, false) }
+-
+-    // Returning `true` indicates that the job is still running, but in async mode.
+-    // In that case we're obligated to call `jobService.jobFinished` as soon as the async block finishes.
+-    return true
++    return locationBundles
+   }
+ 
+   //region private
+@@ -126,10 +134,8 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+       return
+     }
+ 
+-    if (!LocationHelpers.isAnyProviderAvailable(context)) {
+-      Log.w(TAG, "There is no location provider available")
+-      return
+-    }
++    // WakeMeUp patch: register even while location is switched off (e.g. at boot), so updates
++    // arrive as soon as the user turns it on.
+     val task = mTask ?: run {
+       Log.w(TAG, "Could not find a location task for the location update")
+       return
+@@ -165,66 +171,47 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+       return
+     }
+-    if (!AppForegroundedSingleton.isForegrounded) {
+-      Log.w(TAG, "Foreground location task cannot be started while the app is in the background!")
+-      return
+-    }
+     val task = mTask ?: run {
+       Log.w(TAG, "Location task is null")
+       return
+     }
+-    val options: ReadableArguments = MapArguments(task.options)
+-    val useForegroundService = shouldUseForegroundService(task.options)
+-
+-    // Service is already running, but the task has been registered again without `foregroundService` option.
+-    if (mService != null && !useForegroundService) {
++    if (!shouldUseForegroundService(task.options)) {
+       stopForegroundService()
+       return
+     }
+-
+-    // Service is not running and the user don't want to start foreground service.
+-    if (!useForegroundService) {
++    // WakeMeUp patch: also try from the background, so tracking recovers after a reboot, an app
++    // update or a process kill. Android allows it in those cases, and a refusal is handled.
++    if (!hasLocationPermission()) {
++      Log.w(TAG, "Foreground location task needs the location permission")
+       return
+     }
++    LocationTaskService.start(context, task.appScopeKey, task.name, foregroundServiceBundle(task.options))
++  }
+ 
+-    // Foreground service is requested but not running.
+-    if (mService == null) {
+-      val serviceIntent = Intent(context, LocationTaskService::class.java)
+-      val extras = Bundle()
+-      val serviceOptions = options.getArguments(FOREGROUND_SERVICE_KEY).toBundle()
+-
+-      // extras param name is appId for legacy reasons
+-      extras.putString("appId", task.appScopeKey)
+-      extras.putString("taskName", task.name)
+-      extras.putBoolean("killService", serviceOptions.getBoolean("killServiceOnDestroy", false))
+-      serviceIntent.putExtras(extras)
+-      context.startForegroundService(serviceIntent)
+-      context.bindService(
+-        serviceIntent,
+-        object : ServiceConnection {
+-          override fun onServiceConnected(name: ComponentName, service: IBinder) {
+-            mService = (service as? ServiceBinder)?.service
+-            mService?.let {
+-              it.setParentContext(context)
+-              it.startForeground(serviceOptions)
+-            }
+-          }
++  // Options restored from storage hold JSON nulls, which a Bundle cannot store, so copy known fields only.
++  private fun foregroundServiceBundle(options: Map<String, Any?>): Bundle {
++    val serviceOptions = options[FOREGROUND_SERVICE_KEY] as? Map<*, *> ?: emptyMap<String, Any?>()
++    return Bundle().apply {
++      for (key in listOf("notificationTitle", "notificationBody", "notificationColor")) {
++        putString(key, serviceOptions[key] as? String)
++      }
++      putBoolean("killServiceOnDestroy", serviceOptions["killServiceOnDestroy"] as? Boolean ?: false)
++    }
++  }
+ 
+-          override fun onServiceDisconnected(name: ComponentName) {
+-            mService?.stop()
+-            mService = null
+-          }
+-        },
+-        Context.BIND_AUTO_CREATE
+-      )
+-    } else {
+-      // Restart the service with new service options.
+-      mService?.startForeground(options.getArguments(FOREGROUND_SERVICE_KEY).toBundle())
++  private fun hasLocationPermission(): Boolean {
++    val granted = { permission: String ->
++      context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+     }
++    val foreground = granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION)
++    val background = AppForegroundedSingleton.isForegrounded ||
++      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
++      granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
++    return foreground && background
+   }
+ 
+   private fun stopForegroundService() {
+-    mService?.stop()
++    LocationTaskService.stop()
+   }
+ 
+   private fun deferLocations(locations: List<Location>) {
+@@ -262,8 +249,15 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+       mDeferredDistance = 0.0
+       mDeferredLocations.clear()
+ 
+-      // Schedule new job.
+-      taskManagerUtils.scheduleJob(context, mTask, data)
++      if (LocationTaskService.isActive) {
++        // WakeMeUp patch: Android holds jobs back in Doze, which can start minutes after the screen
++        // turns off. The foreground service already keeps the process alive, so run the task now.
++        val releaseWakeLock = TaskWakeLock.acquire(context)
++        executeTaskWithLocationBundles(toLocationBundles(data)) { releaseWakeLock() }
++      } else {
++        // Schedule new job.
++        taskManagerUtils.scheduleJob(context, mTask, data)
++      }
+     }
+   }
+ 
+@@ -276,7 +270,8 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+       // Don't defer location updates when the activity is in foreground state.
+       return true
+     }
+-    val oldestLocation = mLastReportedLocation ?: mDeferredLocations[0]
++    // Nothing reported since the process started, so don't hold back the first location.
++    val oldestLocation = mLastReportedLocation ?: return true
+     val newestLocation = mDeferredLocations[mDeferredLocations.size - 1]
+     val options: Arguments = MapHelper(task.options)
+     val distance = options.getDouble("deferredUpdatesDistance")
+@@ -314,6 +309,7 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
+   companion object {
+     private const val TAG = "LocationTaskConsumer"
+     private const val FOREGROUND_SERVICE_KEY = "foregroundService"
++    private const val MAX_LAST_LOCATION_AGE_NS = 2 * 60 * 1_000_000_000L
+     private var sLastTimestamp: Long = 0
+     fun shouldUseForegroundService(options: Map<String?, Any?>): Boolean {
+       return options.containsKey(FOREGROUND_SERVICE_KEY)
+diff --git a/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/TaskWakeLock.kt b/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/TaskWakeLock.kt
+new file mode 100644
+index 0000000..4723f2c
+--- /dev/null
++++ b/node_modules/expo-location/android/src/main/java/expo/modules/location/taskConsumers/TaskWakeLock.kt
+@@ -0,0 +1,29 @@
++package expo.modules.location.taskConsumers
++
++import android.content.Context
++import android.os.PowerManager
++
++/**
++ * WakeMeUp patch: keeps the CPU on while JavaScript handles a location event with the screen off.
++ */
++internal object TaskWakeLock {
++  private const val TAG = "expo-location:task"
++
++  // Long enough to load the app in the background and start the alarm.
++  private const val TIMEOUT_MS = 30_000L
++
++  /** Returns a function that releases the lock. It also expires by itself. */
++  fun acquire(context: Context): () -> Unit {
++    val wakeLock = try {
++      (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
++        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG)
++        .apply {
++          setReferenceCounted(false)
++          acquire(TIMEOUT_MS)
++        }
++    } catch (e: SecurityException) {
++      null
++    }
++    return { wakeLock?.release() }
++  }
++}

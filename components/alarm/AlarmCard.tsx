@@ -3,10 +3,12 @@ import React from 'react';
 import {View, Text, TouchableOpacity, Switch, StyleSheet, Alert} from 'react-native';
 import {Alarm} from '@/models/Alarm';
 import {alarmToneLabels} from '@/assets/audio/alarm-tones';
+import {getAlarmRadius} from '@/utils/alarmLogic';
+import {formatDistance} from '@/services/locationService';
 
 interface AlarmCardProps {
     alarm: Alarm;
-    onToggle: (id: string) => void;
+    onToggle: (id: string, active: boolean) => void;
     onEdit: (id: string) => void;
     onDelete: (id: string) => void;
 }
@@ -50,8 +52,9 @@ export default function AlarmCard({alarm, onToggle, onEdit, onDelete}: AlarmCard
                     </View>
                 </View>
                 <Switch
+                    accessibilityLabel={`${alarm.title} alarm`}
                     value={alarm.active}
-                    onValueChange={() => onToggle(alarm.id)}
+                    onValueChange={(active) => onToggle(alarm.id, active)}
                     trackColor={{false: '#d1d5db', true: '#3b82f6'}}
                     thumbColor={'#ffffff'}
                 />
@@ -62,6 +65,11 @@ export default function AlarmCard({alarm, onToggle, onEdit, onDelete}: AlarmCard
                 <Text style={styles.coords}>
                     {alarm.coords.latitude.toFixed(4)}, {alarm.coords.longitude.toFixed(4)}
                 </Text>
+            </View>
+
+            <View style={styles.details}>
+                <Text style={styles.label}>📏 Rings within</Text>
+                <Text style={styles.tone}>{formatDistance(getAlarmRadius(alarm))}</Text>
             </View>
 
             <View style={styles.details}>

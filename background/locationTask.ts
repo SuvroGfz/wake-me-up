@@ -1,18 +1,16 @@
 // background/locationTask.ts
 import * as TaskManager from 'expo-task-manager';
-import { loadAlarms } from '@/services/alarmService';
-import { calculateDistance } from '@/services/locationService';
-import { triggerAlarm } from '@/services/alarmManagerService';
-import { LOCATION_TASK_NAME, PROXIMITY_THRESHOLD_METERS, ALARM_TRIGGERED_KEY } from '@/constants/values';
+import type { LocationObject } from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-
-// Minimum time (ms) after alarm activation before it can trigger.
-// Prevents instant triggering when alarm is created at current location.
-const ACTIVATION_COOLDOWN_MS = 60_000; // 60 seconds
+import { loadAlarms, updateAlarm } from '@/services/alarmService';
+import { resumeInterruptedAlarm, triggerAlarm } from '@/services/alarmManagerService';
+import { markGeofencesStale, restoreGeofences } from '@/background/startLocationTracking';
+import { evaluateAlarm, type LocationPoint } from '@/utils/alarmLogic';
+import { LOCATION_TASK_NAME, ALARM_TRIGGERED_KEY } from '@/constants/values';
 
 /**
- * Background location tracking task
- * This runs even when app is closed/backgrounded
+ * Background location tracking task.
+ * Runs even when the app is closed or in the background.
  */
 TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }) => {
     try {
@@ -21,27 +19,14 @@ TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }) => {
             return;
         }
 
-        if (!data) {
-            console.warn('[LocationTask] No data received');
-            return;
-        }
+        const locations = (data as { locations?: LocationObject[] } | null)?.locations;
+        if (!locations || locations.length === 0) return;
 
-        const { locations } = data as any;
+        await resumeInterruptedAlarm();
 
-        if (!locations || locations.length === 0) {
-            console.warn('[LocationTask] No locations in data');
-            return;
-        }
+        const activeAlarms = (await loadAlarms()).filter((a) => a.active);
+        if (activeAlarms.length === 0) return;
 
-        // Get all active alarms
-        const alarms = await loadAlarms();
-        const activeAlarms = alarms.filter((a) => a.active);
-
-        if (activeAlarms.length === 0) {
-            return;
-        }
-
-        // Load ALL triggered statuses once before the loops (1 disk read)
         let triggeredMap: Record<string, string> = {};
         try {
             const raw = await AsyncStorage.getItem(ALARM_TRIGGERED_KEY);
@@ -50,81 +35,32 @@ TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }) => {
             console.error('[LocationTask] Failed to load triggered statuses', e);
         }
 
-        let triggeredAny = false;
+        const points: LocationPoint[] = locations.map((l) => ({
+            latitude: l.coords.latitude,
+            longitude: l.coords.longitude,
+            timestamp: l.timestamp,
+            accuracy: l.coords.accuracy,
+        }));
 
-        // Use only the most recent location for accuracy
-        const location = locations[locations.length - 1];
-        const currentCoords = {
-            latitude: location.coords.latitude,
-            longitude: location.coords.longitude,
-        };
-
-        // Check each active alarm
         for (const alarm of activeAlarms) {
             try {
-                // Skip already-triggered alarms (in-memory check)
                 if (triggeredMap[alarm.id]) continue;
 
-                // Cooldown: skip if alarm was activated/created less than 60s ago
-                const activatedAt = alarm.activatedAt || alarm.createdAt;
-                if (activatedAt) {
-                    const elapsedMs = Date.now() - new Date(activatedAt).getTime();
-                    if (elapsedMs < ACTIVATION_COOLDOWN_MS) {
-                        const remainSec = Math.round((ACTIVATION_COOLDOWN_MS - elapsedMs) / 1000);
-                        console.log(`[LocationTask] Alarm "${alarm.title}": cooldown (${remainSec}s left)`);
-                        continue;
-                    }
+                const { ring, leftArea } = evaluateAlarm(alarm, points, Date.now());
+                if (leftArea) {
+                    await updateAlarm(alarm.id, { needsExit: false });
+                    markGeofencesStale(); // its geofence goes back to the normal size
                 }
-
-                // Validate alarm has valid coordinates
-                if (!alarm.coords ||
-                    typeof alarm.coords.latitude !== 'number' ||
-                    typeof alarm.coords.longitude !== 'number' ||
-                    (alarm.coords.latitude === 0 && alarm.coords.longitude === 0)) {
-                    console.warn(`[LocationTask] Alarm "${alarm.title}" has invalid coords, skipping`);
-                    continue;
-                }
-
-                // Calculate distance
-                const distance = calculateDistance(currentCoords, alarm.coords);
-
-                console.log(
-                    `[LocationTask] Alarm "${alarm.title}": ${distance}m away ` +
-                    `(threshold: ${PROXIMITY_THRESHOLD_METERS}m) | ` +
-                    `User: ${currentCoords.latitude.toFixed(6)},${currentCoords.longitude.toFixed(6)} → ` +
-                    `Alarm: ${alarm.coords.latitude.toFixed(6)},${alarm.coords.longitude.toFixed(6)}`
-                );
-
-                // Check if within threshold
-                if (distance <= PROXIMITY_THRESHOLD_METERS) {
-                    console.log(`[LocationTask] 🚨 ALARM TRIGGERED: ${alarm.title}`);
-
-                    // Mark as triggered BEFORE calling triggerAlarm to prevent duplicates
-                    triggeredMap[alarm.id] = new Date().toISOString();
-                    triggeredAny = true;
-
-                    // Persist triggered status immediately
-                    try {
-                        await AsyncStorage.setItem(ALARM_TRIGGERED_KEY, JSON.stringify(triggeredMap));
-                    } catch (e) {
-                        console.error('[LocationTask] Failed to persist triggered status', e);
-                    }
-
-                    // Trigger alarm (sound + notification + popup)
-                    await triggerAlarm(alarm.id);
-                }
+                // triggerAlarm records the triggered status itself, and undoes it
+                // when nothing could alert the user, so the next update retries.
+                if (ring) await triggerAlarm(alarm.id);
             } catch (innerError) {
                 console.error(`[LocationTask] Error checking alarm ${alarm.id}:`, innerError);
             }
         }
+        await restoreGeofences();
     } catch (err) {
         console.error('[LocationTask] Fatal error:', err);
     }
 });
 
-/**
- * Check if location task is registered
- */
-export const isLocationTaskDefined = (): boolean => {
-    return TaskManager.isTaskDefined(LOCATION_TASK_NAME);
-};

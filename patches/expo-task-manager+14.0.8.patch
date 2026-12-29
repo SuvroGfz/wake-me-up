@@ -1,0 +1,40 @@
+diff --git a/node_modules/expo-task-manager/android/src/main/java/expo/modules/taskManager/TaskService.java b/node_modules/expo-task-manager/android/src/main/java/expo/modules/taskManager/TaskService.java
+index 2b6c2fa..8ab8c8b 100644
+--- a/node_modules/expo-task-manager/android/src/main/java/expo/modules/taskManager/TaskService.java
++++ b/node_modules/expo-task-manager/android/src/main/java/expo/modules/taskManager/TaskService.java
+@@ -206,16 +206,9 @@ public class TaskService implements SingletonModule, TaskServiceInterface {
+       if (appEvents.size() == 0) {
+         sEvents.remove(appScopeKey);
+ 
+-        // Invalidate app record but after 2 seconds delay so we can still take batched events.
+-        Handler handler = new Handler();
+-        handler.postDelayed(new Runnable() {
+-          @Override
+-          public void run() {
+-            if (!sEvents.containsKey(appScopeKey)) {
+-              invalidateAppRecord(appScopeKey);
+-            }
+-          }
+-        }, 2000);
++        // WakeMeUp patch: the app used to be destroyed here 2 seconds after its last background task.
++        // That would silence an alarm which that task has just started, and reload all JavaScript
++        // for every location update. Android frees the process itself when it is no longer needed.
+       }
+     }
+ 
+@@ -600,15 +593,6 @@ public class TaskService implements SingletonModule, TaskServiceInterface {
+     return weakRef == null ? null : weakRef.get();
+   }
+ 
+-  private void invalidateAppRecord(String appScopeKey) {
+-    HeadlessAppLoader appLoader = getAppLoader();
+-    if (appLoader != null) {
+-      if (getAppLoader().invalidateApp(appScopeKey)) {
+-        sHeadlessTaskManagers.remove(appScopeKey);
+-      }
+-    }
+-  }
+-
+   private void finishJobAfterTimeout(final JobService jobService, final JobParameters params, long timeout) {
+     Handler handler = new Handler();
+     handler.postDelayed(new Runnable() {

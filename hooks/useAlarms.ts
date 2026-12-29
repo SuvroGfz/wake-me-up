@@ -1,7 +1,9 @@
 // hooks/useAlarms.ts
 import {useState, useCallback} from 'react';
 import {Alarm} from '@/models/Alarm';
-import {loadAlarms, toggleAlarmActive, deleteAlarm, saveAlarms} from '@/services/alarmService';
+import {loadAlarms, setAlarmActive, deleteAlarm, deleteAllAlarms} from '@/services/alarmService';
+import {getActiveAlarmId, stopAlarm, stopIfRinging} from '@/services/alarmManagerService';
+import {syncTracking} from '@/background/startLocationTracking';
 
 export const useAlarms = () => {
     const [alarms, setAlarms] = useState<Alarm[]>([]);
@@ -16,7 +18,6 @@ export const useAlarms = () => {
         setError(null);
         try {
             const data = await loadAlarms();
-            console.log("loaded alarms: ", data)
             setAlarms(data);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to load alarms');
@@ -27,20 +28,22 @@ export const useAlarms = () => {
     }, []);
 
     /**
-     * Toggle alarm active state
+     * Toggle alarm active state. Returns the updated alarm.
      */
-    const toggle = useCallback(async (id: string) => {
+    const toggle = useCallback(async (id: string, active: boolean) => {
+        // Move the switch right away; saving may wait for a location.
+        setAlarms((prev) => prev.map((a) => (a.id === id ? { ...a, active } : a)));
         try {
-            const newState = await toggleAlarmActive(id);
-            setAlarms(prev =>
-                prev.map(a =>
-                    a.id === id ? { ...a, active: newState, color: newState ? 'green' : 'red' } : a
-                )
-            );
-
+            if (!active) await stopIfRinging(id);
+            const updated = await setAlarmActive(id, active);
+            if (updated) setAlarms((prev) => prev.map((a) => (a.id === id ? updated : a)));
+            await syncTracking();
+            return updated;
         } catch (err) {
+            setAlarms((prev) => prev.map((a) => (a.id === id ? { ...a, active: !active } : a)));
             setError(err instanceof Error ? err.message : 'Failed to toggle alarm');
             console.error('[useAlarms] Toggle error:', err);
+            return null;
         }
     }, []);
 
@@ -49,9 +52,11 @@ export const useAlarms = () => {
      */
     const remove = useCallback(async (id: string) => {
         try {
+            await stopIfRinging(id);
             const success = await deleteAlarm(id);
             if (success) {
                 setAlarms((prev) => prev.filter((a) => a.id !== id));
+                await syncTracking();
             }
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to delete alarm');
@@ -64,8 +69,11 @@ export const useAlarms = () => {
      */
     const removeAll = useCallback(async () => {
         try {
-            await saveAlarms([]);
+            // Delete first, so stopping one alarm cannot start another that was waiting
+            await deleteAllAlarms();
+            if (await getActiveAlarmId()) await stopAlarm();
             setAlarms([]);
+            await syncTracking();
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to delete all alarms');
             console.error('[useAlarms] Delete all error:', err);

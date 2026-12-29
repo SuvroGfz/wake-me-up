@@ -15,22 +15,32 @@ export interface Alarm {
     active: boolean;
     createdAt: string;
     triggeredAt?: string;
-    // NEW FIELDS
+    activatedAt?: string;         // ISO timestamp of last activation (for cooldown)
+    radius?: number;              // trigger distance in meters (missing on alarms made before v1.0.8)
+    needsExit?: boolean;          // activated while already inside the area; rings only after leaving it
     customToneUri?: string | null;       // file:// or content:// tone
     vibrate?: boolean;            // vibration enabled
     color?: 'green' | 'red';      // map display color
-    activatedAt?: string;         // ISO timestamp of last activation (for cooldown)
 }
 
-export const createAlarm = (title, coords, tone): Alarm => ({
-    id: `alarm_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-    title,
-    coords,
-    tone,
-    customToneUri: null,     // NEW
-    vibrate: true,           // NEW
-    color: 'green',          // NEW
-    active: true,
-    createdAt: new Date().toISOString(),
-    activatedAt: new Date().toISOString(),
-});
+export const createAlarm = (
+    title: string,
+    coords: Coordinates,
+    tone: AlarmTone,
+    radius: number
+): Alarm => {
+    const now = new Date().toISOString();
+    return {
+        id: `alarm_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+        title,
+        coords,
+        tone,
+        radius,
+        customToneUri: null,
+        vibrate: true,
+        color: 'green',
+        active: true,
+        createdAt: now,
+        activatedAt: now,
+    };
+};

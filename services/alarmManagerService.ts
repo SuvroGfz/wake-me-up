@@ -1,58 +1,126 @@
 // services/alarmManagerService.ts
-// replace imports at top to include Alarm type and audio changes
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Alarm } from '@/models/Alarm';
-import { getAlarmById, updateAlarm, markAlarmTriggered } from '@/services/alarmService';
-import { playAlarmSound, stopAlarmSound } from '@/services/audioService';
 import {
-    sendAlarmNotification,
-    showPersistentAlarmNotification,
-    cancelAllNotifications
-} from '@/services/notificationService';
+    getAlarmById,
+    updateAlarm,
+    markAlarmTriggered,
+    isAlarmTriggered,
+    clearTriggeredStatus,
+} from '@/services/alarmService';
+import { playAlarmSound, stopAlarmSound, isAlarmPlaying } from '@/services/audioService';
+import { sendAlarmNotification, cancelAllNotifications } from '@/services/notificationService';
+import { syncTracking } from '@/background/startLocationTracking';
 import { ACTIVE_ALARM_KEY } from '@/constants/values';
 
+export interface AlarmEvent {
+    type: 'ring' | 'stop';
+    alarmId: string;
+}
 
-import * as Haptics from 'expo-haptics';
-import { EventEmitter } from 'expo-modules-core';
+const listeners = new Set<(event: AlarmEvent) => void>();
 
+/** Lets open screens react when an alarm starts or stops. Returns an unsubscribe function. */
+export const addAlarmListener = (listener: (event: AlarmEvent) => void): (() => void) => {
+    listeners.add(listener);
+    return () => {
+        listeners.delete(listener);
+    };
+};
+
+const emit = (event: AlarmEvent) => {
+    listeners.forEach((listener) => {
+        try {
+            listener(event);
+        } catch (error) {
+            console.error('[AlarmManager] Listener failed:', error);
+        }
+    });
+};
+
+let volumeStopEnabled = false;
+let triggering = false;
+// Kept only in memory, so it is empty again if Android restarts the app while an alarm rings.
+let ringingAlarmId: string | null = null;
+let lastStoppedAlarmId: string | null = null;
+// Alarms whose area was reached while another alarm was ringing
+const waitingAlarmIds = new Set<string>();
 
 /**
- * Trigger an alarm (sound + notification + popup)
+ * Trigger an alarm (sound + vibration + notification + alarm screen).
+ * Sound and notification are independent: if one fails, the other still alerts the user.
+ * Returns false when the alarm did not ring; it is then left ready for another try.
  */
-
-const volumeEmitter = new EventEmitter();
-let volumeStopEnabled = false;
-
 export const triggerAlarm = async (alarmId: string): Promise<boolean> => {
-    try {
-        const alarm = await getAlarmById(alarmId);
+    if (triggering) {
+        waitingAlarmIds.add(alarmId);
+        return false;
+    }
+    triggering = true;
 
-        if (!alarm || !alarm.active) {
-            console.log('[AlarmManager] Alarm not found or inactive:', alarmId);
+    try {
+        // Let the current alarm finish; this one rings when that is stopped. The sound alone does
+        // not tell, as a phone call can pause it.
+        if (ringingAlarmId === alarmId) return false;
+        if (ringingAlarmId || (await isAlarmPlaying())) {
+            waitingAlarmIds.add(alarmId);
             return false;
         }
 
-        // Mark as triggered
+        const alarm = await getAlarmById(alarmId);
+        if (!alarm || !alarm.active) return false;
+        if (await isAlarmTriggered(alarmId)) return false;
+
+        ringingAlarmId = alarmId;
+        lastStoppedAlarmId = null;
+        waitingAlarmIds.delete(alarmId);
         await markAlarmTriggered(alarmId);
+        try {
+            await AsyncStorage.setItem(ACTIVE_ALARM_KEY, alarmId);
+        } catch (error) {
+            console.error('[AlarmManager] Failed to save active alarm:', error);
+        }
 
-        // Save as currently active alarm
-        await AsyncStorage.setItem(ACTIVE_ALARM_KEY, alarmId);
+        const soundPlaying = await playAlarmSound(alarm);
+        const notified = await sendAlarmNotification(alarm, { withSound: !soundPlaying });
 
-        // Play alarm sound (now pass full alarm)
-        await playAlarmSound(alarm);
+        if (!soundPlaying && !notified) {
+            console.error('[AlarmManager] Could not alert the user, will retry:', alarm.title);
+            await stopAlarmSound();
+            await clearTriggeredStatus(alarmId);
+            await AsyncStorage.removeItem(ACTIVE_ALARM_KEY);
+            ringingAlarmId = null;
+            return false;
+        }
 
-        // Send initial notification and persistent notification
-        await sendAlarmNotification(alarm);
-        await showPersistentAlarmNotification(alarm);
-
-        // Enable hardware-volume-to-stop behavior while alarm rings
         volumeStopEnabled = true;
-
-        console.log('[AlarmManager] ✅ Alarm triggered:', alarm.title);
+        emit({ type: 'ring', alarmId });
+        console.log('[AlarmManager] Alarm triggered:', alarm.title);
         return true;
     } catch (error) {
         console.error('[AlarmManager] Failed to trigger alarm:', error);
         return false;
+    } finally {
+        triggering = false;
+    }
+};
+
+/**
+ * Ring again if Android killed the app while an alarm was ringing and the user never stopped it.
+ */
+export const resumeInterruptedAlarm = async (): Promise<void> => {
+    if (triggering || ringingAlarmId) return;
+    const alarmId = await getActiveAlarmId();
+    if (!alarmId || triggering || ringingAlarmId || alarmId === lastStoppedAlarmId) return;
+
+    await clearTriggeredStatus(alarmId);
+    if (!(await getAlarmById(alarmId))?.active) await AsyncStorage.removeItem(ACTIVE_ALARM_KEY);
+    else await triggerAlarm(alarmId);
+};
+
+const ringNextWaitingAlarm = async (): Promise<void> => {
+    for (const alarmId of [...waitingAlarmIds]) {
+        waitingAlarmIds.delete(alarmId);
+        if (await triggerAlarm(alarmId)) return;
     }
 };
 
@@ -60,35 +128,39 @@ export const triggerAlarm = async (alarmId: string): Promise<boolean> => {
  * Stop the currently ringing alarm
  */
 export const stopAlarm = async (alarmId?: string): Promise<boolean> => {
+    // Silence everything first, so a storage problem can never keep the alarm going.
+    await stopAlarmSound();
+    await cancelAllNotifications();
+    volumeStopEnabled = false;
+    ringingAlarmId = null;
+
+    const activeId = alarmId || (await getActiveAlarmId());
+    if (!activeId) return false;
+    lastStoppedAlarmId = activeId;
+    waitingAlarmIds.delete(activeId);
+
+    let saved = true;
     try {
-        const activeId = alarmId || await AsyncStorage.getItem(ACTIVE_ALARM_KEY);
-
-        if (!activeId) {
-            console.log('[AlarmManager] No active alarm to stop');
-            return false;
-        }
-
-        // Stop audio + vibration
-        await stopAlarmSound();
-
-        // Clear active alarm
         await AsyncStorage.removeItem(ACTIVE_ALARM_KEY);
-
         // Disable the alarm so it doesn't trigger again immediately
-        await updateAlarm(activeId, { active: false });
-
-        // Cancel notifications
-        await cancelAllNotifications();
-
-        // disable hardware stop gate
-        volumeStopEnabled = false;
-
-        console.log('[AlarmManager] ✅ Alarm stopped:', activeId);
-        return true;
+        await updateAlarm(activeId, { active: false, color: 'red' });
+        console.log('[AlarmManager] Alarm stopped:', activeId);
     } catch (error) {
-        console.error('[AlarmManager] Failed to stop alarm:', error);
-        return false;
+        saved = false;
+        console.error('[AlarmManager] Failed to save stopped alarm:', error);
     }
+
+    emit({ type: 'stop', alarmId: activeId });
+    await syncTracking();
+    await ringNextWaitingAlarm();
+    return saved;
+};
+
+/**
+ * Stop an alarm only if it is the one ringing (used before disabling or deleting it)
+ */
+export const stopIfRinging = async (alarmId: string): Promise<void> => {
+    if ((await getActiveAlarmId()) === alarmId) await stopAlarm(alarmId);
 };
 
 /**
@@ -104,24 +176,9 @@ export const getActiveAlarmId = async (): Promise<string | null> => {
 };
 
 /**
- * Check if an alarm is currently ringing
- */
-export const isAlarmRinging = async (): Promise<boolean> => {
-    const activeId = await getActiveAlarmId();
-    return !!activeId;
-};
-
-/**
  * Called by a native listener when volume/power keys are pressed.
  * If an alarm is currently ringing (volumeStopEnabled), this will stop it immediately.
- * (See native/bridge instructions below.)
  */
 export const handleHardwareButton = async (): Promise<void> => {
-    try {
-        if (volumeStopEnabled) {
-            await stopAlarm();
-        }
-    } catch (err) {
-        console.error('[AlarmManager] handleHardwareButton error:', err);
-    }
+    if (volumeStopEnabled) await stopAlarm();
 };

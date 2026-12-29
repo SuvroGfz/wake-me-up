@@ -14,6 +14,8 @@ import {
 import { useFocusEffect, useRouter, useLocalSearchParams } from 'expo-router';
 import { useAlarms } from '@/hooks/useAlarms';
 import AlarmCard from '@/components/alarm/AlarmCard';
+import AlarmHealthBanner from '@/components/alarm/AlarmHealthBanner';
+import { INSIDE_AREA_MESSAGE } from '@/constants/values';
 
 export default function HomeScreen() {
     const router = useRouter();
@@ -72,6 +74,11 @@ export default function HomeScreen() {
                 },
             ]
         );
+    };
+
+    const handleToggle = async (id: string, active: boolean) => {
+        const updated = await toggle(id, active);
+        if (active && updated?.needsExit) Alert.alert('Already in this area', INSIDE_AREA_MESSAGE);
     };
 
     const handleEdit = (id: string) => {
@@ -145,6 +152,8 @@ export default function HomeScreen() {
                 </View>
             )}
 
+            <AlarmHealthBanner hasActiveAlarms={activeCount > 0} />
+
             {/* Alarm List */}
             {loading && alarms.length === 0 ? (
                 <View style={styles.loader}>
@@ -161,7 +170,7 @@ export default function HomeScreen() {
                         ]}>
                             <AlarmCard
                                 alarm={item}
-                                onToggle={toggle}
+                                onToggle={handleToggle}
                                 onEdit={handleEdit}
                                 onDelete={remove}
                             />

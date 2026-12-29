@@ -1,9 +1,9 @@
 // services/audioService.ts — add imports
-import { Audio } from 'expo-av';
+import { Audio, type AVPlaybackSource } from 'expo-av';
 import { Vibration } from 'react-native';
 import { Alarm, AlarmTone } from '@/models/Alarm';
 import { alarmTones } from '@/assets/audio/alarm-tones';
-import { ALARM_VOLUME } from '@/constants/values';
+import { ALARM_VOLUME, DEFAULT_ALARM_TONE } from '@/constants/values';
 
 let currentSound: Audio.Sound | null = null;
 
@@ -25,49 +25,46 @@ export const initAudioMode = async (): Promise<void> => {
 };
 
 /**
- * Play alarm sound
- * Now accepts an Alarm object so we can use customToneUri and vibrate preference.
+ * Play the alarm sound on a loop, with vibration if enabled.
+ * Falls back to the default tone if the chosen one fails.
+ * Never throws; returns whether a sound is playing.
  */
-export const playAlarmSound = async (alarm: Alarm): Promise<void> => {
-    try {
-        // Stop any currently playing sound + vibration
-        await stopAlarmSound();
+export const playAlarmSound = async (alarm: Alarm): Promise<boolean> => {
+    await stopAlarmSound();
 
-        // Choose source:
-        // - if alarm.customToneUri is set, use { uri: alarm.customToneUri }
-        // - otherwise use preset local asset from alarmTones[alarm.tone]
-        const source: any = alarm.customToneUri ? { uri: alarm.customToneUri } : alarmTones[alarm.tone];
+    if (alarm.vibrate !== false) {
+        try {
+            Vibration.vibrate([0, 400, 200, 400, 200], true);
+        } catch (error) {
+            console.warn('[AudioService] Vibration failed or not available:', error);
+        }
+    }
 
-        const { sound } = await Audio.Sound.createAsync(
-            source,
-            {
+    // The app may have been started in the background without any screen.
+    await initAudioMode();
+
+    const sources: AVPlaybackSource[] = [
+        alarm.customToneUri ? { uri: alarm.customToneUri } : alarmTones[alarm.tone],
+        alarmTones[DEFAULT_ALARM_TONE],
+    ].filter(Boolean);
+
+    for (const source of sources) {
+        try {
+            const { sound } = await Audio.Sound.createAsync(source, {
                 isLooping: true,
                 volume: ALARM_VOLUME,
-                staysActiveInBackground: true, // ensure background playback
-            }
-        );
-
-        currentSound = sound;
-
-        // Start vibration pattern if enabled on the alarm
-        try {
-            if (alarm.vibrate) {
-                // pattern: [delay, vibrate, pause, vibrate, pause ...], true => repeat
-                Vibration.vibrate([0, 400, 200, 400, 200], true);
-            }
-        } catch (vErr) {
-            console.warn('[AudioService] Vibration failed or not available:', vErr);
+            });
+            currentSound = sound;
+            const status = await sound.playAsync();
+            if (status.isLoaded) return true;
+        } catch (error) {
+            console.error('[AudioService] Failed to play alarm tone:', error);
         }
-
-        await sound.playAsync();
-
-        console.log(`[AudioService] Playing alarm: ${alarm.title} (${alarm.customToneUri ? 'custom' : alarm.tone})`);
-    } catch (error) {
-        console.error('[AudioService] Failed to play alarm:', error);
-        throw error;
+        await currentSound?.unloadAsync().catch(() => {});
+        currentSound = null;
     }
+    return false;
 };
-
 
 /**
  * Stop alarm sound and vibration

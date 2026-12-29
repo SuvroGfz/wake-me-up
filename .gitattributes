@@ -1,0 +1,2 @@
+# Line endings must match the package files
+patches/*.patch -text

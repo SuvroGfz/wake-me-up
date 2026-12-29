@@ -1,5 +1,5 @@
 // app/alarm-triggered.tsx
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     View,
     Text,
@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { getAlarmById } from '@/services/alarmService';
-import { stopAlarm } from '@/services/alarmManagerService';
+import { addAlarmListener, stopAlarm } from '@/services/alarmManagerService';
 import { Alarm } from '@/models/Alarm';
 
 const { width } = Dimensions.get('window');
@@ -78,9 +78,22 @@ export default function AlarmTriggeredScreen() {
         }
     };
 
+    const hasLeft = useRef(false);
+    const leave = useCallback(() => {
+        if (hasLeft.current) return;
+        hasLeft.current = true;
+        if (router.canGoBack()) router.back();
+        else router.replace('/');
+    }, [router]);
+
+    // Also close when the alarm is stopped from its notification
+    useEffect(() => addAlarmListener((event) => {
+        if (event.type === 'stop') leave();
+    }), [leave]);
+
     const handleStop = async () => {
         await stopAlarm(alarmId);
-        router.back();
+        leave();
     };
 
     if (loading) {
@@ -95,7 +108,7 @@ export default function AlarmTriggeredScreen() {
         return (
             <View style={styles.error}>
                 <Text style={styles.errorText}>Alarm not found</Text>
-                <TouchableOpacity style={styles.button} onPress={() => router.back()}>
+                <TouchableOpacity style={styles.button} onPress={handleStop}>
                     <Text style={styles.buttonText}>Go Back</Text>
                 </TouchableOpacity>
             </View>
@@ -130,7 +143,7 @@ export default function AlarmTriggeredScreen() {
 
                 {/* Alarm Info */}
                 <Text style={styles.title}>WAKE UP!</Text>
-                <Text style={styles.subtitle}>You have arrived at</Text>
+                <Text style={styles.subtitle}>You are close to</Text>
                 <Text style={styles.alarmTitle}>{alarm.title}</Text>
 
                 <View style={styles.infoBox}>
@@ -272,7 +285,7 @@ const styles = StyleSheet.create({
     },
     buttonSubtext: {
         fontSize: 12,
-        color: '#fee2e2',
+        color: '#991b1b',
         marginTop: 4,
     },
     hint: {
